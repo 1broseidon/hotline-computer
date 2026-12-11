@@ -155,7 +155,9 @@ struct Inner {
     revoked: Mutex<Vec<Origin>>,
     /// Every origin a page or frame loaded from here, or a share's storage
     /// went into: a site's data is kept by origin, so signing a site out
-    /// clears the ones under it by name too (`covered`).
+    /// clears the ones under it by name too (`covered`). Kept on disk
+    /// beside the revocations, since the profile keeps their data across a
+    /// restart of this process.
     origins: Mutex<BTreeSet<String>>,
     /// Whether the agent's browser calls go here.
     focused: AtomicBool,
@@ -270,6 +272,7 @@ impl Signin {
         secrets: Secrets,
         downloads: Option<Downloads>,
     ) -> Self {
+        let origins = Mutex::new(read_origins(&spawner.origins()));
         Self(Arc::new(Inner {
             spawner,
             general,
@@ -280,7 +283,7 @@ impl Signin {
             logins: Mutex::default(),
             kept: Mutex::default(),
             revoked: Mutex::default(),
-            origins: Mutex::default(),
+            origins,
             arming: Mutex::default(),
             focused: AtomicBool::new(false),
             last_used: AtomicU64::new(0),
@@ -2208,12 +2211,16 @@ impl Signin {
     /// Notes the origin of `url`, a page or frame that loaded here or a
     /// share's storage: it may hold data a revocation has to clear.
     pub(super) fn loaded(&self, url: &str) {
-        if let Ok(origin) = Origin::of_page(url) {
-            self.0
-                .origins
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(origin.to_string());
+        let Ok(origin) = Origin::of_page(url) else {
+            return;
+        };
+        let mut origins = self
+            .0
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if origins.insert(origin.to_string()) {
+            persist_origins(&self.0.spawner.origins(), &origins);
         }
     }
 
@@ -2400,6 +2407,34 @@ fn persist_revoked(path: &std::path::Path, sites: &[Origin]) {
     }
     let temporary = path.with_extension("tmp");
     let written = std::fs::write(&temporary, serde_json::to_vec(&all).unwrap_or_default())
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(error) = written {
+        eprintln!(
+            "hotline-computer: signed-in browser: {}: {error}",
+            path.display()
+        );
+    }
+}
+
+/// The origins `persist_origins` wrote; what does not read is skipped.
+fn read_origins(path: &std::path::Path) -> BTreeSet<String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|origin| Origin::of_page(origin).is_ok())
+        .collect()
+}
+
+/// Writes `origins` whole, replaced so a crash leaves the old list or the
+/// new one.
+fn persist_origins(path: &std::path::Path, origins: &BTreeSet<String>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension("tmp");
+    let written = std::fs::write(&temporary, serde_json::to_vec(origins).unwrap_or_default())
         .and_then(|()| std::fs::rename(&temporary, path));
     if let Err(error) = written {
         eprintln!(

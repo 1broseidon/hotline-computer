@@ -43,6 +43,10 @@ impl Spawner for Pid1 {
         PathBuf::from(split::SIGNIN_REVOKED)
     }
 
+    fn origins(&self) -> PathBuf {
+        PathBuf::from(split::SIGNIN_ORIGINS)
+    }
+
     fn bridge(&self) -> Bridge {
         Bridge {
             socket: PathBuf::from(split::BRIDGE_SOCKET),

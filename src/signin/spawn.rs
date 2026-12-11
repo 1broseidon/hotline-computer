@@ -41,6 +41,9 @@ pub trait Spawner: Send + Sync {
     /// Where the broker keeps the sites revoked since the browser last
     /// closed, beside the profile's lifetime and in the broker's own hands.
     fn revocations(&self) -> PathBuf;
+    /// Where the broker keeps every origin the browser loaded or a share's
+    /// storage went into, for as long as the profile may hold their data.
+    fn origins(&self) -> PathBuf;
     fn bridge(&self) -> Bridge;
 }
 
@@ -145,6 +148,10 @@ impl Spawner for Direct {
 
     fn revocations(&self) -> PathBuf {
         self.root.join("revoked.json")
+    }
+
+    fn origins(&self) -> PathBuf {
+        self.root.join("origins.json")
     }
 
     fn bridge(&self) -> Bridge {

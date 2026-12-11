@@ -544,6 +544,57 @@ async fn removing_a_share_signs_the_site_out() {
     rig.signin.stop().await;
 }
 
+/// A share's storage on a subdomain of its site, in a real browser: removing
+/// the share clears it too, not only the site's own origin's.
+#[tokio::test]
+async fn removing_a_share_clears_its_subdomains_storage() {
+    if !have_chromium() {
+        return eprintln!("skipped: no chromium");
+    }
+    let _serial = SERIAL.lock().await;
+    let rig = rig(json!({})).await;
+    let site = Origin::site(&rig.url("")).unwrap();
+    let under = format!("http://app.localhost:{}", rig.port);
+    let mut storage = serde_json::Map::new();
+    storage.insert(under.clone(), json!({"token": "sub-session-w4"}));
+    let (_, stored) = rig
+        .signin
+        .share("SHARED", vec![site], Vec::new(), storage)
+        .await
+        .unwrap();
+    assert_eq!(stored, 1, "the subdomain's storage went in");
+    let items = |running: Running| {
+        let signin = rig.signin.clone();
+        let under = under.clone();
+        async move {
+            let tab = signin.current(&running).await.unwrap();
+            let _ = running
+                .cdp
+                .on(&tab.session, "DOMStorage.enable", json!({}))
+                .await;
+            running
+                .cdp
+                .on(
+                    &tab.session,
+                    "DOMStorage.getDOMStorageItems",
+                    json!({"storageId": {"securityOrigin": under, "isLocalStorage": true}}),
+                )
+                .await
+                .unwrap()
+                .to_string()
+        }
+    };
+    let before = items(rig.signin.browser().await.unwrap()).await;
+    assert!(before.contains("sub-session-w4"), "{before}");
+    rig.signin.unshare("SHARED", &[]).await.unwrap().unwrap();
+    let after = items(rig.signin.browser().await.unwrap()).await;
+    assert!(
+        !after.contains("sub-session-w4"),
+        "the subdomain's session outlived the share: {after}"
+    );
+    rig.signin.stop().await;
+}
+
 /// A share revoked while the browser is stopped is cleared from the profile
 /// then, not at the next start: a broker that starts again over the same
 /// profile (a restart) knows nothing of the revocation, and a login still
@@ -886,6 +937,37 @@ async fn signing_a_site_out_covers_the_origins_under_it() {
             "https://example.com"
         ]
     );
+}
+
+/// The profile keeps a subdomain's data when this process restarts, so the
+/// origins it loaded are kept too: a site signed out after a restart still
+/// clears the ones under it.
+#[tokio::test]
+async fn a_site_signed_out_after_a_restart_still_covers_the_origins_under_it() {
+    let root = tempfile::tempdir().unwrap();
+    let before = Signin::new(
+        Box::new(spawn::Direct::new(root.path().join("signin"))),
+        Box::new(Recorder::default()),
+        crate::secrets::Secrets::default(),
+        None,
+    );
+    before.loaded("https://app.example.com/inbox");
+    before.loaded("https://elsewhere.test/");
+    drop(before);
+    let after = Signin::new(
+        Box::new(spawn::Direct::new(root.path().join("signin"))),
+        Box::new(Recorder::default()),
+        crate::secrets::Secrets::default(),
+        None,
+    );
+    let site = Origin::site("https://example.com").unwrap();
+    after.forget(&[site]).await.unwrap();
+    let mut revoked: Vec<String> = read_revoked(&root.path().join("signin").join("revoked.json"))
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    revoked.sort();
+    assert_eq!(revoked, ["https://app.example.com", "https://example.com"]);
 }
 
 /// A revocation is a login or a passkey taken away, or a site it no longer
