@@ -2331,7 +2331,7 @@ impl Signin {
     }
 
     /// Clears `sites`' data (storage, caches, service workers) through a
-    /// tab other than `closing`: Chromium answers `Storage.clearDataForOrigin`
+    /// tab other than `closing`, or a blank one made and closed for it: Chromium answers `Storage.clearDataForOrigin`
     /// on the browser's own session with "Internal error", since that
     /// session has no storage partition to clear, and only a page's does.
     async fn clear_site_data(&self, running: &Running, sites: &[Origin], closing: &[String]) {
@@ -2344,6 +2344,7 @@ impl Signin {
             .iter()
             .rfind(|tab| tab.ready && !closing.contains(&tab.target))
             .cloned();
+        let made = open.is_none();
         let tab = match open {
             Some(tab) => tab,
             None => match self.new_tab(running).await {
@@ -2369,6 +2370,14 @@ impl Signin {
                     "hotline-computer: signed-in browser: {site}'s data was not cleared: {error}"
                 );
             }
+        }
+        // A blank tab made only for the clear goes with it: a sign-out
+        // leaves no tab it did not find.
+        if made {
+            let _ = running
+                .cdp
+                .call("Target.closeTarget", json!({"targetId": tab.target}))
+                .await;
         }
     }
 }
