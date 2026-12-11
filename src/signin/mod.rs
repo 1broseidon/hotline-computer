@@ -32,7 +32,7 @@ pub mod spawn;
 pub mod split;
 mod wait;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -153,6 +153,12 @@ struct Inner {
     /// Sites signed out while the browser was stopped: their cookies and
     /// data in its profile go when it next starts, before anything loads.
     revoked: Mutex<Vec<Origin>>,
+    /// Every origin a page or frame loaded from here, or a share's storage
+    /// went into: a site's data is kept by origin, so signing a site out
+    /// clears the ones under it by name too (`covered`). Kept on disk
+    /// beside the revocations, since the profile keeps their data across a
+    /// restart of this process.
+    origins: Mutex<BTreeSet<String>>,
     /// Whether the agent's browser calls go here.
     focused: AtomicBool,
     last_used: AtomicU64,
@@ -266,6 +272,7 @@ impl Signin {
         secrets: Secrets,
         downloads: Option<Downloads>,
     ) -> Self {
+        let origins = Mutex::new(read_origins(&spawner.origins()));
         Self(Arc::new(Inner {
             spawner,
             general,
@@ -276,6 +283,7 @@ impl Signin {
             logins: Mutex::default(),
             kept: Mutex::default(),
             revoked: Mutex::default(),
+            origins,
             arming: Mutex::default(),
             focused: AtomicBool::new(false),
             last_used: AtomicU64::new(0),
@@ -609,14 +617,6 @@ impl Signin {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         revoked.extend(read_revoked(&self.0.spawner.revocations()));
-        for site in &revoked {
-            let _ = cdp
-                .call(
-                    "Storage.clearDataForOrigin",
-                    json!({"origin": site.to_string(), "storageTypes": "all"}),
-                )
-                .await;
-        }
         let kept: Vec<Value> = cookies
             .iter()
             .filter(|cookie| cookie_within(cookie, &sites) && !cookie_within(cookie, &revoked))
@@ -650,6 +650,8 @@ impl Signin {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Their site data, once a tab is there to clear it through.
+        self.clear_site_data(&running, &revoked, &[]).await;
         tokio::spawn(self.clone().watch(running.clone()));
         Ok(running)
     }
@@ -1053,6 +1055,7 @@ impl Signin {
         }
         let note = match hop {
             Hop::Stay => {
+                self.loaded(&url);
                 let _ = cdp
                     .on(
                         session,
@@ -2199,12 +2202,51 @@ impl Signin {
 
     // ---- revocation ------------------------------------------------------
 
-    /// Signs `sites` out: their cookies and site data go, and their tabs
-    /// close. Answers how many cookies and tabs went.
+    /// Notes the origin of `url`, a page or frame that loaded here or a
+    /// share's storage: it may hold data a revocation has to clear.
+    pub(super) fn loaded(&self, url: &str) {
+        let Ok(origin) = Origin::of_page(url) else {
+            return;
+        };
+        let mut origins = self
+            .0
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if origins.insert(origin.to_string()) {
+            persist_origins(&self.0.spawner.origins(), &origins);
+        }
+    }
+
+    /// `sites` and every origin under them that loaded here or took a
+    /// share's storage. A site opens here with its subdomains
+    /// (`Origin::allows`), but DevTools clears site data one origin at a
+    /// time, so `https://example.com` alone would leave
+    /// `https://app.example.com`'s storage signed in.
+    fn covered(&self, sites: &[Origin]) -> Vec<Origin> {
+        let mut covered = sites.to_vec();
+        let origins = self
+            .0
+            .origins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for origin in origins.iter().filter_map(|url| Origin::of_page(url).ok()) {
+            if sites.iter().any(|site| site.allows(&origin)) && !covered.contains(&origin) {
+                covered.push(origin);
+            }
+        }
+        covered
+    }
+
+    /// Signs `sites` out: their cookies and site data go, their
+    /// subdomains' with them, and their tabs close. Answers how many
+    /// cookies and tabs went.
     pub async fn forget(&self, sites: &[Origin]) -> Result<(usize, usize), String> {
         if sites.is_empty() {
             return Ok((0, 0));
         }
+        let covered = self.covered(sites);
+        let sites = covered.as_slice();
         {
             let mut kept = self
                 .0
@@ -2229,7 +2271,7 @@ impl Signin {
         if self.0.stop_inside_forget.swap(false, Ordering::SeqCst) {
             self.stop().await;
         }
-        let signed_out = self.sign_out(&running.cdp, sites).await;
+        let signed_out = self.sign_out(&running, sites).await;
         if signed_out.is_err() {
             // The browser went (an idle stop between taking it and these
             // calls saved every cookie, the revoked ones too): taken out
@@ -2255,7 +2297,12 @@ impl Signin {
     }
 
     /// `forget`'s DevTools part, on a running browser.
-    async fn sign_out(&self, cdp: &Cdp, sites: &[Origin]) -> Result<(usize, usize), String> {
+    async fn sign_out(
+        &self,
+        running: &Running,
+        sites: &[Origin],
+    ) -> Result<(usize, usize), String> {
+        let cdp = &running.cdp;
         let stored = cdp.call("Storage.getCookies", json!({})).await?;
         let cookies = stored["cookies"].as_array().cloned().unwrap_or_default();
         let (gone, kept): (Vec<Value>, Vec<Value>) = cookies
@@ -2265,14 +2312,8 @@ impl Signin {
             cdp.call("Storage.clearCookies", json!({})).await?;
             set_cookies(cdp, kept.iter().map(cookie_param).collect()).await;
         }
-        for site in sites {
-            let _ = cdp
-                .call(
-                    "Storage.clearDataForOrigin",
-                    json!({"origin": site.to_string(), "storageTypes": "all"}),
-                )
-                .await;
-        }
+        // Tabs first: a page still open could write its storage back after
+        // the clear.
         let doomed: Vec<String> = self
             .lock_tabs()
             .list
@@ -2285,7 +2326,80 @@ impl Signin {
                 .call("Target.closeTarget", json!({"targetId": target}))
                 .await;
         }
+        // Off the list as they close, not when Chromium reports them gone:
+        // the agent's next call must not land on a closed tab's session.
+        {
+            let mut tabs = self.lock_tabs();
+            tabs.list.retain(|tab| !doomed.contains(&tab.target));
+            if tabs
+                .current
+                .as_ref()
+                .is_some_and(|current| doomed.contains(current))
+            {
+                tabs.current = None;
+            }
+        }
+        self.clear_site_data(running, sites, &doomed).await;
         Ok((gone.len(), doomed.len()))
+    }
+
+    /// Clears `sites`' data (storage, caches, service workers) through a
+    /// tab other than `closing`, or a blank one made and closed for it: Chromium answers `Storage.clearDataForOrigin`
+    /// on the browser's own session with "Internal error", since that
+    /// session has no storage partition to clear, and only a page's does.
+    async fn clear_site_data(&self, running: &Running, sites: &[Origin], closing: &[String]) {
+        if sites.is_empty() {
+            return;
+        }
+        let open = self
+            .lock_tabs()
+            .list
+            .iter()
+            .rfind(|tab| tab.ready && !closing.contains(&tab.target))
+            .cloned();
+        let made = open.is_none();
+        let previous = self.lock_tabs().current.clone();
+        let tab = match open {
+            Some(tab) => tab,
+            None => match self.new_tab(running).await {
+                Ok(tab) => tab,
+                Err(error) => {
+                    return eprintln!(
+                        "hotline-computer: signed-in browser: site data was not cleared: {error}"
+                    );
+                }
+            },
+        };
+        for site in sites {
+            if let Err(error) = running
+                .cdp
+                .on(
+                    &tab.session,
+                    "Storage.clearDataForOrigin",
+                    json!({"origin": site.to_string(), "storageTypes": "all"}),
+                )
+                .await
+            {
+                eprintln!(
+                    "hotline-computer: signed-in browser: {site}'s data was not cleared: {error}"
+                );
+            }
+        }
+        // A blank tab made only for the clear goes with it: a sign-out
+        // leaves no tab it did not find.
+        // It was never the agent's tab: taken off the list now, not when
+        // Chromium reports it gone, so the agent's next call does not land
+        // on it.
+        if made {
+            let _ = running
+                .cdp
+                .call("Target.closeTarget", json!({"targetId": tab.target}))
+                .await;
+            let mut tabs = self.lock_tabs();
+            tabs.list.retain(|open| open.target != tab.target);
+            tabs.current =
+                previous.filter(|current| tabs.list.iter().any(|open| &open.target == current));
+        }
     }
 }
 
@@ -2359,6 +2473,34 @@ fn persist_revoked(path: &std::path::Path, sites: &[Origin]) {
     }
     let temporary = path.with_extension("tmp");
     let written = std::fs::write(&temporary, serde_json::to_vec(&all).unwrap_or_default())
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(error) = written {
+        eprintln!(
+            "hotline-computer: signed-in browser: {}: {error}",
+            path.display()
+        );
+    }
+}
+
+/// The origins `persist_origins` wrote; what does not read is skipped.
+fn read_origins(path: &std::path::Path) -> BTreeSet<String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|origin| Origin::of_page(origin).is_ok())
+        .collect()
+}
+
+/// Writes `origins` whole, replaced so a crash leaves the old list or the
+/// new one.
+fn persist_origins(path: &std::path::Path, origins: &BTreeSet<String>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension("tmp");
+    let written = std::fs::write(&temporary, serde_json::to_vec(origins).unwrap_or_default())
         .and_then(|()| std::fs::rename(&temporary, path));
     if let Err(error) = written {
         eprintln!(

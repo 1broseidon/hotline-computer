@@ -65,6 +65,9 @@ pub const SIGNIN_PROFILE: &str = "/var/lib/hotline-computer/signin/profile";
 pub const BROKER_STATE: &str = "/var/lib/hotline-computer/broker";
 /// The sites revoked since the signed-in browser last closed in order.
 pub const SIGNIN_REVOKED: &str = "/var/lib/hotline-computer/broker/signin-revoked.json";
+/// Every origin the signed-in browser loaded or a share's storage went
+/// into, so a revocation after a restart still clears their data.
+pub const SIGNIN_ORIGINS: &str = "/var/lib/hotline-computer/broker/signin-origins.json";
 pub const PROXY_ADDR: &str = "127.0.0.1:3128";
 pub const AGENT_HOME: &str = "/home/agent";
 
