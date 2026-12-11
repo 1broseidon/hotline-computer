@@ -617,14 +617,6 @@ impl Signin {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         revoked.extend(read_revoked(&self.0.spawner.revocations()));
-        for site in &revoked {
-            let _ = cdp
-                .call(
-                    "Storage.clearDataForOrigin",
-                    json!({"origin": site.to_string(), "storageTypes": "all"}),
-                )
-                .await;
-        }
         let kept: Vec<Value> = cookies
             .iter()
             .filter(|cookie| cookie_within(cookie, &sites) && !cookie_within(cookie, &revoked))
@@ -658,6 +650,8 @@ impl Signin {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Their site data, once a tab is there to clear it through.
+        self.clear_site_data(&running, &revoked, &[]).await;
         tokio::spawn(self.clone().watch(running.clone()));
         Ok(running)
     }
@@ -2277,7 +2271,7 @@ impl Signin {
         if self.0.stop_inside_forget.swap(false, Ordering::SeqCst) {
             self.stop().await;
         }
-        let signed_out = self.sign_out(&running.cdp, sites).await;
+        let signed_out = self.sign_out(&running, sites).await;
         if signed_out.is_err() {
             // The browser went (an idle stop between taking it and these
             // calls saved every cookie, the revoked ones too): taken out
@@ -2303,7 +2297,12 @@ impl Signin {
     }
 
     /// `forget`'s DevTools part, on a running browser.
-    async fn sign_out(&self, cdp: &Cdp, sites: &[Origin]) -> Result<(usize, usize), String> {
+    async fn sign_out(
+        &self,
+        running: &Running,
+        sites: &[Origin],
+    ) -> Result<(usize, usize), String> {
+        let cdp = &running.cdp;
         let stored = cdp.call("Storage.getCookies", json!({})).await?;
         let cookies = stored["cookies"].as_array().cloned().unwrap_or_default();
         let (gone, kept): (Vec<Value>, Vec<Value>) = cookies
@@ -2327,9 +2326,40 @@ impl Signin {
                 .call("Target.closeTarget", json!({"targetId": target}))
                 .await;
         }
+        self.clear_site_data(running, sites, &doomed).await;
+        Ok((gone.len(), doomed.len()))
+    }
+
+    /// Clears `sites`' data (storage, caches, service workers) through a
+    /// tab other than `closing`: Chromium answers `Storage.clearDataForOrigin`
+    /// on the browser's own session with "Internal error", since that
+    /// session has no storage partition to clear, and only a page's does.
+    async fn clear_site_data(&self, running: &Running, sites: &[Origin], closing: &[String]) {
+        if sites.is_empty() {
+            return;
+        }
+        let open = self
+            .lock_tabs()
+            .list
+            .iter()
+            .rfind(|tab| tab.ready && !closing.contains(&tab.target))
+            .cloned();
+        let tab = match open {
+            Some(tab) => tab,
+            None => match self.new_tab(running).await {
+                Ok(tab) => tab,
+                Err(error) => {
+                    return eprintln!(
+                        "hotline-computer: signed-in browser: site data was not cleared: {error}"
+                    );
+                }
+            },
+        };
         for site in sites {
-            if let Err(error) = cdp
-                .call(
+            if let Err(error) = running
+                .cdp
+                .on(
+                    &tab.session,
                     "Storage.clearDataForOrigin",
                     json!({"origin": site.to_string(), "storageTypes": "all"}),
                 )
@@ -2340,7 +2370,6 @@ impl Signin {
                 );
             }
         }
-        Ok((gone.len(), doomed.len()))
     }
 }
 
