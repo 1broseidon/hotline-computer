@@ -2313,14 +2313,8 @@ impl Signin {
             cdp.call("Storage.clearCookies", json!({})).await?;
             set_cookies(cdp, kept.iter().map(cookie_param).collect()).await;
         }
-        for site in sites {
-            let _ = cdp
-                .call(
-                    "Storage.clearDataForOrigin",
-                    json!({"origin": site.to_string(), "storageTypes": "all"}),
-                )
-                .await;
-        }
+        // Tabs first: a page still open could write its storage back after
+        // the clear.
         let doomed: Vec<String> = self
             .lock_tabs()
             .list
@@ -2332,6 +2326,19 @@ impl Signin {
             let _ = cdp
                 .call("Target.closeTarget", json!({"targetId": target}))
                 .await;
+        }
+        for site in sites {
+            if let Err(error) = cdp
+                .call(
+                    "Storage.clearDataForOrigin",
+                    json!({"origin": site.to_string(), "storageTypes": "all"}),
+                )
+                .await
+            {
+                eprintln!(
+                    "hotline-computer: signed-in browser: {site}'s data was not cleared: {error}"
+                );
+            }
         }
         Ok((gone.len(), doomed.len()))
     }

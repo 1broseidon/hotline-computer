@@ -601,6 +601,13 @@ async fn removing_a_share_clears_its_subdomains_storage() {
     assert_eq!(stored, 1, "the subdomain's storage went in");
     let before = items().await;
     assert!(before.contains("sub-session-w4"), "{before}");
+    let subdomain = Origin::of_page(&under).unwrap();
+    assert!(
+        rig.signin
+            .covered(std::slice::from_ref(&site))
+            .contains(&subdomain),
+        "signing the site out names {under}"
+    );
     rig.signin.unshare("SHARED", &[]).await.unwrap().unwrap();
     rig.signin.unshare("OPENER", &[]).await.unwrap().unwrap();
     // Granted again with nothing in it, to look.
