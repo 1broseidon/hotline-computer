@@ -545,7 +545,9 @@ async fn removing_a_share_signs_the_site_out() {
 }
 
 /// A share's storage on a subdomain of its site, in a real browser: removing
-/// the share clears it too, not only the site's own origin's.
+/// the share clears it too, not only the site's own origin's. DevTools sets
+/// and reads an origin's storage through a frame of that origin, so the
+/// subdomain is open in the tab each time.
 #[tokio::test]
 async fn removing_a_share_clears_its_subdomains_storage() {
     if !have_chromium() {
@@ -555,39 +557,55 @@ async fn removing_a_share_clears_its_subdomains_storage() {
     let rig = rig(json!({})).await;
     let site = Origin::site(&rig.url("")).unwrap();
     let under = format!("http://app.localhost:{}", rig.port);
+    let open_under = || async {
+        rig.signin
+            .share(
+                "OPENER",
+                vec![site.clone()],
+                Vec::new(),
+                serde_json::Map::new(),
+            )
+            .await
+            .unwrap();
+        assert!(rig.signin.routes(&format!("{under}/plain")));
+        rig.browser(json!({"action": "navigate", "url": format!("{under}/plain")}))
+            .await
+            .unwrap();
+    };
+    let items = || async {
+        let running = rig.signin.browser().await.unwrap();
+        let tab = rig.signin.current(&running).await.unwrap();
+        let _ = running
+            .cdp
+            .on(&tab.session, "DOMStorage.enable", json!({}))
+            .await;
+        running
+            .cdp
+            .on(
+                &tab.session,
+                "DOMStorage.getDOMStorageItems",
+                json!({"storageId": {"securityOrigin": under, "isLocalStorage": true}}),
+            )
+            .await
+            .unwrap()
+            .to_string()
+    };
+    open_under().await;
     let mut storage = serde_json::Map::new();
     storage.insert(under.clone(), json!({"token": "sub-session-w4"}));
     let (_, stored) = rig
         .signin
-        .share("SHARED", vec![site], Vec::new(), storage)
+        .share("SHARED", vec![site.clone()], Vec::new(), storage)
         .await
         .unwrap();
     assert_eq!(stored, 1, "the subdomain's storage went in");
-    let items = |running: Running| {
-        let signin = rig.signin.clone();
-        let under = under.clone();
-        async move {
-            let tab = signin.current(&running).await.unwrap();
-            let _ = running
-                .cdp
-                .on(&tab.session, "DOMStorage.enable", json!({}))
-                .await;
-            running
-                .cdp
-                .on(
-                    &tab.session,
-                    "DOMStorage.getDOMStorageItems",
-                    json!({"storageId": {"securityOrigin": under, "isLocalStorage": true}}),
-                )
-                .await
-                .unwrap()
-                .to_string()
-        }
-    };
-    let before = items(rig.signin.browser().await.unwrap()).await;
+    let before = items().await;
     assert!(before.contains("sub-session-w4"), "{before}");
     rig.signin.unshare("SHARED", &[]).await.unwrap().unwrap();
-    let after = items(rig.signin.browser().await.unwrap()).await;
+    rig.signin.unshare("OPENER", &[]).await.unwrap().unwrap();
+    // Granted again with nothing in it, to look.
+    open_under().await;
+    let after = items().await;
     assert!(
         !after.contains("sub-session-w4"),
         "the subdomain's session outlived the share: {after}"
