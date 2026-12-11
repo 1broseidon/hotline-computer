@@ -2326,6 +2326,19 @@ impl Signin {
                 .call("Target.closeTarget", json!({"targetId": target}))
                 .await;
         }
+        // Off the list as they close, not when Chromium reports them gone:
+        // the agent's next call must not land on a closed tab's session.
+        {
+            let mut tabs = self.lock_tabs();
+            tabs.list.retain(|tab| !doomed.contains(&tab.target));
+            if tabs
+                .current
+                .as_ref()
+                .is_some_and(|current| doomed.contains(current))
+            {
+                tabs.current = None;
+            }
+        }
         self.clear_site_data(running, sites, &doomed).await;
         Ok((gone.len(), doomed.len()))
     }
@@ -2345,6 +2358,7 @@ impl Signin {
             .rfind(|tab| tab.ready && !closing.contains(&tab.target))
             .cloned();
         let made = open.is_none();
+        let previous = self.lock_tabs().current.clone();
         let tab = match open {
             Some(tab) => tab,
             None => match self.new_tab(running).await {
@@ -2373,11 +2387,18 @@ impl Signin {
         }
         // A blank tab made only for the clear goes with it: a sign-out
         // leaves no tab it did not find.
+        // It was never the agent's tab: taken off the list now, not when
+        // Chromium reports it gone, so the agent's next call does not land
+        // on it.
         if made {
             let _ = running
                 .cdp
                 .call("Target.closeTarget", json!({"targetId": tab.target}))
                 .await;
+            let mut tabs = self.lock_tabs();
+            tabs.list.retain(|open| open.target != tab.target);
+            tabs.current =
+                previous.filter(|current| tabs.list.iter().any(|open| &open.target == current));
         }
     }
 }
